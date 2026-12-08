@@ -4,13 +4,15 @@ import asyncio
 import json
 import os
 import re
+import time
+import sqlite3
 from pathlib import Path
 
 from dotenv import load_dotenv
 from telethon import TelegramClient, events
 
 
-BASE = Path(__file__).resolve().parent
+BASE = Path(os.getenv("TELEGRAM_MUSIC_BASE", str(Path(__file__).resolve().parent)))
 ENV_FILE = BASE / ".env"
 SESSION_DIR = BASE / "session"
 STATE_FILE = BASE / "state.json"
@@ -79,21 +81,18 @@ def load_state():
         return json.loads(
             STATE_FILE.read_text(encoding="utf-8")
         )
-    except Exception:
-        return {"downloaded": []}
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("Cannot read Telegram download state; refusing to discard history") from exc
 
 
 def save_state(state):
     tmp = STATE_FILE.with_suffix(".tmp")
 
-    tmp.write_text(
-        json.dumps(
-            state,
-            indent=2,
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
+    with tmp.open('w', encoding='utf-8') as stream:
+        tmp.chmod(0o600)
+        json.dump(state, stream, indent=2, ensure_ascii=False)
+        stream.flush()
+        os.fsync(stream.fileno())
 
     tmp.replace(STATE_FILE)
 
@@ -114,7 +113,7 @@ def safe_filename(name):
         name,
     ).strip()
 
-    return name[:220]
+    return name.encode('utf-8')[:200].decode('utf-8', errors='ignore')
 
 
 def get_audio_extension(message):
@@ -202,18 +201,56 @@ downloaded = set(
 )
 
 
-client = TelegramClient(
-    str(SESSION),
-    API_ID,
-    API_HASH,
-)
+client = None
+download_lock = asyncio.Lock()
 
 
 async def download_message(message):
-    key = str(message.id)
+    async with download_lock:
+        return await _download_message(message)
 
-    if key in downloaded:
-        return False
+
+def remember(message, destination, persist=True):
+    key = str(message.id)
+    downloaded.add(key)
+    state.setdefault("files", {})[key] = {
+        "name": destination.name,
+        "source_size": message.file.size,
+        "size": destination.stat().st_size,
+    }
+    state["downloaded"] = sorted(downloaded, key=int)
+    state.setdefault("failed", {}).pop(key, None)
+    state["last_activity"] = time.time()
+    if persist:
+        save_state(state)
+
+
+async def enrich(message, destination):
+    helper = os.getenv("MUSIC_ENRICHER")
+    python = os.getenv("MUSIC_ENRICHER_PYTHON")
+    if not helper or not python:
+        return
+    audio = getattr(message, "audio", None)
+    title = performer = ""
+    for attr in getattr(audio, "attributes", []):
+        title = getattr(attr, "title", None) or title
+        performer = getattr(attr, "performer", None) or performer
+    thumb = destination.with_name('.' + destination.name + '.thumb.jpg')
+    try:
+        result = await message.download_media(file=str(thumb), thumb=-1)
+        args = [python, helper, '--file', str(destination), '--title', title, '--artist', performer]
+        if result and thumb.is_file():
+            args += ['--cover', str(thumb)]
+        proc = await asyncio.create_subprocess_exec(*args)
+        code = await proc.wait()
+        if code:
+            print(f'Metadata enrichment deferred: exit {code}', flush=True)
+    finally:
+        thumb.unlink(missing_ok=True)
+
+
+async def _download_message(message):
+    key = str(message.id)
 
     if not is_audio(message):
         return False
@@ -224,6 +261,21 @@ async def download_message(message):
         return False
 
     destination = DOWNLOAD_DIR / filename
+
+    record = state.setdefault("files", {}).get(key)
+    if record:
+        recorded = DOWNLOAD_DIR / Path(record['name']).name
+        if recorded.is_file() and recorded.stat().st_size > 0 and not record.get('needs_recovery'):
+            return False
+    elif key in downloaded:
+        candidates = [destination.with_name(f'{destination.stem} [tg-{message.id}]{destination.suffix}'), destination]
+        existing = next((p for p in candidates if p.is_file() and p.stat().st_size == message.file.size
+                         and not any(other_key != key and row.get('name') == p.name
+                                     and row.get('source_size') != message.file.size
+                                     for other_key, row in state['files'].items())), None)
+        if existing:
+            remember(message, existing, persist=False)
+            return False
 
     # Never overwrite an existing track.
     if destination.exists():
@@ -242,25 +294,36 @@ async def download_message(message):
         flush=True,
     )
 
-    result = await message.download_media(
-        file=str(destination)
-    )
+    if destination.exists():
+        raise FileExistsError('Refusing to overwrite an existing Telegram track')
+    partial = destination.with_name('.' + destination.name + '.part')
+    try:
+        with partial.open('wb') as stream:
+            result = await message.download_media(file=stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        expected = message.file.size
+        actual = partial.stat().st_size
+        if result is None or actual <= 0 or (expected and actual != expected):
+            raise OSError(f'Incomplete media: {actual} of {expected} bytes')
+        with partial.open('rb') as stream:
+            header = stream.read(4)
+        if header == b'fLaC' and destination.suffix.lower() != '.flac':
+            destination = destination.with_suffix('.flac')
+            if destination.exists():
+                destination = destination.with_name(f'{destination.stem} [tg-{message.id}].flac')
+            if destination.exists():
+                raise FileExistsError('Refusing to overwrite an existing FLAC track')
+        partial.replace(destination)
+    finally:
+        partial.unlink(missing_ok=True)
 
-    if not result:
-        print(
-            f"❌ Download failed: {filename}",
-            flush=True,
-        )
-        return False
-
-    downloaded.add(key)
-
-    state["downloaded"] = sorted(
-        downloaded,
-        key=lambda x: int(x),
-    )
-
-    save_state(state)
+    remember(message, destination)
+    try:
+        await enrich(message, destination)
+        remember(message, destination)
+    except Exception as exc:
+        print(f'Metadata enrichment deferred: {type(exc).__name__}', flush=True)
 
     print(
         f"✅ {destination.name}",
@@ -282,11 +345,13 @@ async def initial_sync(entity):
 
     found = 0
     saved = 0
+    newest = state.get('last_seen_id', 0)
 
     async for message in client.iter_messages(
         entity,
         reverse=True,
     ):
+        newest = max(newest, message.id)
         if not is_audio(message):
             continue
 
@@ -297,6 +362,8 @@ async def initial_sync(entity):
                 saved += 1
 
         except Exception as e:
+            state.setdefault('failed', {})[str(message.id)] = type(e).__name__
+            save_state(state)
             print(
                 f"❌ Message {message.id}: "
                 f"{type(e).__name__}: {e}",
@@ -309,9 +376,81 @@ async def initial_sync(entity):
     print("Downloaded  :", saved)
     print()
     print("👀 Waiting for new tracks...")
+    state['last_sync'] = time.time()
+    state['last_seen_id'] = newest
+    save_state(state)
+
+
+async def catch_up(entity):
+    newest = state.get('last_seen_id', 0)
+    async for message in client.iter_messages(entity, min_id=newest, reverse=True):
+        newest = max(newest, message.id)
+        if not is_audio(message):
+            continue
+        try:
+            await download_message(message)
+        except Exception as exc:
+            state.setdefault('failed', {})[str(message.id)] = type(exc).__name__
+    state['last_seen_id'] = newest
+    state['last_sync'] = time.time()
+    save_state(state)
+
+
+async def retry_failed(entity):
+    while True:
+        await asyncio.sleep(300)
+        try:
+            await catch_up(entity)
+        except Exception as exc:
+            print(f'Channel catch-up deferred: {type(exc).__name__}', flush=True)
+        for key in list(state.get('failed', {})):
+            try:
+                message = await client.get_messages(entity, ids=int(key))
+                if message and is_audio(message):
+                    await download_message(message)
+            except Exception as exc:
+                print(f'Retry {key}: {type(exc).__name__}', flush=True)
+        await repair_covers(entity)
+
+
+async def repair_covers(entity):
+    database = os.getenv('MUSIC_LIBRARY_DB')
+    if not database or time.time() - state.get('last_artwork_repair', 0) < 86400:
+        return
+    try:
+        with sqlite3.connect(Path(database).as_uri() + '?mode=ro', uri=True) as db:
+            missing = {Path(row[0]).name for row in db.execute(
+                "SELECT path FROM media_file WHERE has_cover_art=0 AND missing=0 AND path LIKE 'telegram/%'")}
+        repaired = 0
+        for key, record in list(state.get('files', {}).items()):
+            if record['name'] not in missing:
+                continue
+            destination = DOWNLOAD_DIR / Path(record['name']).name
+            if not destination.is_file():
+                continue
+            message = await client.get_messages(entity, ids=int(key))
+            if message and is_audio(message):
+                await enrich(message, destination)
+                repaired += 1
+                await asyncio.sleep(1)
+        state['last_artwork_repair'] = time.time()
+        save_state(state)
+        print(f'Source artwork checked: {repaired}', flush=True)
+    except Exception as exc:
+        print(f'Source artwork retry deferred: {type(exc).__name__}', flush=True)
 
 
 async def main():
+    global client
+    by_name = {}
+    for record in state.get('files', {}).values():
+        by_name.setdefault(record['name'], []).append(record)
+    for records in by_name.values():
+        if len({record.get('source_size') for record in records}) > 1:
+            for record in records:
+                record['needs_recovery'] = True
+    save_state(state)
+    client = TelegramClient(str(SESSION), API_ID, API_HASH)
     await client.start()
 
     me = await client.get_me()
@@ -349,6 +488,8 @@ async def main():
                 )
 
         except Exception as e:
+            state.setdefault('failed', {})[str(event.message.id)] = type(e).__name__
+            save_state(state)
             print(
                 f"❌ New message error: "
                 f"{type(e).__name__}: {e}",
@@ -356,8 +497,13 @@ async def main():
             )
 
     await initial_sync(entity)
-
-    await client.run_until_disconnected()
+    await repair_covers(entity)
+    retry = asyncio.create_task(retry_failed(entity))
+    try:
+        await client.run_until_disconnected()
+    finally:
+        retry.cancel()
+        await asyncio.gather(retry, return_exceptions=True)
 
 
 if __name__ == "__main__":

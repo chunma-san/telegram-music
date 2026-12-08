@@ -105,3 +105,15 @@ Keep your configuration and session files private and back up the old
 environment before replacing it.
 
 Dependency resolution, Telethon imports and service startup passed. No test messages were sent.
+
+## Recovery and automatic metadata
+
+Downloads are serialized, written to hidden temporary files, checked against Telegram's declared byte size and renamed only after completion. State maps message IDs to files and recovers missing recorded files. Existing history is adopted without downloading the whole channel again. Failed messages retry every five minutes. Keep state.json and the authenticated session private and backed up. Corrupt state stops startup instead of discarding history.
+
+Optional MUSIC_ENRICHER and MUSIC_ENRICHER_PYTHON configure the metadata helper from the music-metadata project. New tracks can use their Telegram title, performer and source thumbnail; existing tags and artwork are retained. Optional MUSIC_LIBRARY_DB points to a locally readable Navidrome database; missing Telegram artwork is retried once a day. No audio is sent to a recognition service.
+
+TELEGRAM_MUSIC_BASE can relocate application state. Configure TELEGRAM_CHANNEL and DOWNLOAD_DIR in the private environment. Run python -m unittest discover -v for interrupted-download, duplicate-event and recovery checks.
+
+A five-minute incremental channel reconciliation catches missed events after network interruptions, without rescanning or downloading the whole channel.
+
+Legacy history entries that share one filename but declare different media sizes are marked for recovery. FLAC payloads receive a .flac extension even when source names or MIME metadata say MP3. Original files must be retained separately when reconciling an existing library.
